@@ -42,6 +42,21 @@ const progressSchema = Type.Union(
 	},
 );
 
+interface WaitState {
+	status?: string;
+	label?: string;
+	startedAt?: number;
+	resume?: Record<string, unknown>;
+}
+
+// Only timer and file waits are re-armed after a restart: both are safe to replay. Commands never are,
+// and neither are progress checkers, which are commands too. A re-armed timer gets the automatic countdown.
+function resumableState(spec: WaitSpec): Pick<WaitState, "startedAt" | "resume"> {
+	if (spec.command) return {};
+	const { label, file, cwd, timeoutSeconds, resumePrompt } = spec;
+	return { startedAt: spec.startedAt, resume: { label, file, cwd, timeoutSeconds, resumePrompt } };
+}
+
 export default function (pi: ExtensionAPI) {
 	let active:
 		{ waiter: EventWaiter; ctx: ExtensionContext; progress?: ProgressMonitor | TimerProgressMonitor } | undefined;
@@ -85,12 +100,12 @@ export default function (pi: ExtensionAPI) {
 		active = undefined;
 	}
 
-	function arm(options: unknown, ctx: ExtensionContext): WaitSpec {
+	function arm(options: unknown, ctx: ExtensionContext, startedAt?: number): WaitSpec {
 		if (ctx.mode !== "tui" && ctx.mode !== "rpc") {
 			throw new Error("wait_for_event needs a live interactive or RPC session; print/JSON mode exits after the turn.");
 		}
 		if (active) throw new Error(`Already waiting for ${active.waiter.spec.label}. Use /wait-event cancel first.`);
-		const spec = normalizeOptions(options, ctx.cwd);
+		const spec = { ...normalizeOptions(options, ctx.cwd), startedAt: startedAt ?? Date.now() };
 		const waiter = new EventWaiter(spec, (result: WaitResult) => {
 			if (active?.waiter !== waiter) return;
 			clearProgress();
@@ -107,15 +122,17 @@ export default function (pi: ExtensionAPI) {
 				{ triggerTurn: true, deliverAs: "followUp" },
 			);
 		});
-		pi.appendEntry(STATE_TYPE, { status: "waiting", label: spec.label });
+		pi.appendEntry(STATE_TYPE, { status: "waiting", label: spec.label, ...resumableState(spec) });
 		active = { waiter, ctx };
 		ctx.ui.setStatus(STATUS_KEY, `Waiting: ${spec.label} (/wait-event cancel)`);
 		waiter.start();
 		if (spec.progress) setProgress(spec.progress);
 		if (!spec.progress && !spec.command && !spec.file) {
 			const current = active;
-			const monitor = new TimerProgressMonitor(spec.timeoutSeconds, (value, unavailable) =>
-				showProgress(current, monitor, value, unavailable),
+			const monitor = new TimerProgressMonitor(
+				spec.timeoutSeconds,
+				(value, unavailable) => showProgress(current, monitor, value, unavailable),
+				spec.startedAt,
 			);
 			current.progress = monitor;
 			monitor.start();
@@ -294,21 +311,39 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", () => stop());
 	pi.on("session_tree", (_event, ctx) => {
 		if (!active) return;
+		const label = active.waiter.spec.label;
 		stop();
+		pi.appendEntry(STATE_TYPE, { status: "cancelled", label });
 		ctx.ui.notify("Event wait cancelled after session tree navigation.", "info");
 	});
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		stop();
 		// Never replay arbitrary commands after reload/resume: they may have side effects.
+		// Timer and file waits carry their absolute start time and are re-armed instead.
 		const entry = [...ctx.sessionManager.getBranch()]
 			.reverse()
 			.find((item) => item.type === "custom" && item.customType === STATE_TYPE);
 		if (entry?.type !== "custom") return;
-		const data = entry.data as { status?: string; label?: string } | undefined;
+		const data = entry.data as WaitState | undefined;
 		if (data?.status !== "waiting") return;
+		const continuesSession = event.reason === "startup" || event.reason === "reload" || event.reason === "resume";
+		let failure = "";
+		if (continuesSession && data.resume && data.startedAt !== undefined && (ctx.mode === "tui" || ctx.mode === "rpc")) {
+			try {
+				const spec = arm(data.resume, ctx, data.startedAt);
+				const deadline = data.startedAt + spec.timeoutSeconds * 1000;
+				ctx.ui.notify(
+					`Re-armed wait (${spec.label}) after ${event.reason}. ${deadline > Date.now() ? `Deadline ${new Date(deadline).toISOString()}.` : "Deadline passed, waking shortly."}`,
+					"info",
+				);
+				return;
+			} catch (error) {
+				failure = ` Re-arm failed: ${String(error)}`;
+			}
+		}
 		pi.appendEntry(STATE_TYPE, { status: "interrupted", label: data.label });
 		ctx.ui.notify(
-			`Previous wait (${data.label ?? "event"}) was interrupted. Re-arm it explicitly if needed.`,
+			`Previous wait (${data.label ?? "event"}) was interrupted. Re-arm it explicitly if needed.${failure}`,
 			"warning",
 		);
 	});

@@ -378,8 +378,14 @@ interrupting its current work.
   by SIGKILL after two seconds. This covers ordinary descendants, not processes
   that deliberately daemonize. On Windows only the direct child is terminated.
 - Quit, reload, session replacement, or tree navigation cancels the active waiter.
-  **Waits do not survive closing Pi**, and commands are never replayed automatically
-  after resume. A persisted interrupted-wait marker tells you to re-arm explicitly.
+  Timer and file waits are re-armed when the same session starts again (startup,
+  `/reload` or resume): the waiting entry stores the absolute start time, so the
+  original deadline is kept. A timer that ran out while Pi was closed wakes the
+  agent about a second after resume, and an overdue file wait still reads its file
+  once. New and forked sessions never re-arm a copied wait. Command waits are
+  never replayed automatically, because they may have side effects. For those, a
+  persisted interrupted-wait marker tells you to re-arm explicitly. Waits only
+  wake while a Pi session is open, so something has to resume the session.
 - Call the tool alone: Pi only honors a terminating tool batch when every tool
   in that batch returns `terminate: true`. `model-only` exposure keeps this tool
   directly available even when codemode hides ordinary tools.

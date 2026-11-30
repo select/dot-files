@@ -8,6 +8,7 @@ import { normalizeProgress, type ProgressOptions, type ProgressSpec } from "./pr
 
 export const OUTPUT_LIMIT = 24_000;
 export const DRAIN_MILLISECONDS = 250;
+export const OVERDUE_GRACE_MILLISECONDS = 1000;
 
 export interface WaitOptions {
 	label: string;
@@ -23,6 +24,7 @@ export interface WaitOptions {
 export interface WaitSpec extends WaitOptions {
 	cwd: string;
 	timeoutSeconds: number;
+	startedAt?: number;
 	progress?: ProgressSpec;
 }
 
@@ -139,7 +141,12 @@ export class EventWaiter {
 	}
 
 	start(): void {
-		this.startedAt = Date.now();
+		this.startedAt = this.spec.startedAt ?? Date.now();
+		// A re-armed wait keeps its original deadline, with a short grace so an overdue file wait still gets one read.
+		const deadlineMilliseconds = Math.max(
+			this.startedAt + this.spec.timeoutSeconds * 1000 - Date.now(),
+			OVERDUE_GRACE_MILLISECONDS,
+		);
 		// Defer startup until the arming tool has returned its terminating result.
 		this.timer = setTimeout(() => {
 			if (this.finished) return;
@@ -150,7 +157,7 @@ export class EventWaiter {
 						output: this.output,
 						truncated: this.truncated,
 					}),
-				this.spec.timeoutSeconds * 1000,
+				deadlineMilliseconds,
 			);
 			if (this.spec.command) this.startCommand();
 			else if (this.spec.file) void this.pollFile();
