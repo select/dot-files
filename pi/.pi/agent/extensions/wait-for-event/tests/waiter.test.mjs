@@ -32,12 +32,12 @@ function waiting(t, options, cwd = process.cwd()) {
 	return { waiter, result, results };
 }
 
-async function eventually(predicate) {
-	for (let attempt = 0; attempt < 200; attempt++) {
+async function eventually(predicate, milliseconds = 2000) {
+	for (let attempt = 0; attempt < milliseconds / 10; attempt++) {
 		if (predicate()) return;
 		await sleep(10);
 	}
-	assert.fail("Expected condition within two seconds");
+	assert.fail(`Expected condition within ${milliseconds} ms`);
 }
 
 test("validates source selection, timeout, argument types and paths", () => {
@@ -535,25 +535,103 @@ test("duplicate wait is rejected; status/cancel do not trigger the agent", runti
 	assert.equal(run.session.getBranch().at(-1).data.status, "cancelled");
 });
 
-test(
-	"shutdown/tree navigation prevent stale wakes; interrupted commands are not replayed",
-	runtimeOptions,
-	async (t) => {
+test("shutdown/tree navigation prevent stale wakes", runtimeOptions, async (t) => {
+	const run = await runtime(t);
+	await run.call({ label: "tree", file: "tree-event" });
+	await run.emit("session_tree");
+	await writeFile(join(run.directory, "tree-event"), "done");
+	await sleep(50);
+	assert.equal(run.messages.length, 0);
+});
+
+test("interrupted commands are not replayed after reload", runtimeOptions, async (t) => {
+	const run = await runtime(t);
+	await run.call({ label: "old command", command: process.execPath, args: ["-e", "setInterval(() => {}, 100)"] });
+	await run.emit("session_shutdown", { reason: "reload" });
+	await run.emit("session_start", { reason: "reload" });
+	assert.match(run.notices.at(-1), /interrupted/);
+	assert.equal(run.session.getBranch().at(-1).data.status, "interrupted");
+	assert.equal(await run.emit("cache_warming_decision"), undefined);
+});
+
+test("file waits are re-armed after reload or resume and wake once", runtimeOptions, async (t) => {
+	for (const reason of ["reload", "resume", "startup"]) {
 		const run = await runtime(t);
-		await run.call({ label: "old session", file: "event" });
-		await run.emit("session_shutdown", { reason: "reload" });
-		await run.emit("session_start", { reason: "reload" });
+		await run.call({ label: "file " + reason, file: reason + ".exit", resumePrompt: "Verify" });
+		await run.emit("session_shutdown", { reason });
+		await run.emit("session_start", { reason });
+		assert.match(run.notices.at(-1), /Re-armed wait \(file /);
+		assert.deepEqual(await run.emit("cache_warming_decision"), { action: "stop" });
+		await writeFile(join(run.directory, reason + ".exit"), "done");
+		await eventually(() => run.messages.length === 1);
+		assert.match(run.messages[0].message.content, /Event file received/);
+		assert.match(run.messages[0].message.content, /Verify/);
+		await sleep(50);
+		assert.equal(run.messages.length, 1);
+	}
+});
+
+test("timer waits are re-armed with their original deadline", runtimeOptions, async (t) => {
+	const run = await runtime(t);
+	await run.call({ label: "Pause", timeoutSeconds: 3 });
+	await run.emit("session_shutdown", { reason: "reload" });
+	await sleep(1200);
+	await run.emit("session_start", { reason: "reload" });
+	assert.match(run.notices.at(-1), /Re-armed wait \(Pause\)/);
+	const waiting = run.session.getBranch().filter((entry) => entry.data?.status === "waiting");
+	assert.equal(waiting.length, 2);
+	assert.equal(waiting[1].data.startedAt, waiting[0].data.startedAt);
+	await sleep(1000);
+	assert.equal(run.messages.length, 0);
+	await eventually(() => run.messages.length === 1, 3000);
+	assert.match(run.messages[0].message.content, /Timer elapsed after 3 seconds/);
+	assert.ok(Date.now() - waiting[0].data.startedAt < 4500);
+});
+
+test("an overdue timer wait wakes shortly after resume, an overdue file wait still reads its file", runtimeOptions, async (t) => {
+	const run = await runtime(t);
+	await run.call({ label: "Pause", timeoutSeconds: 1 });
+	await run.emit("session_shutdown", { reason: "quit" });
+	await sleep(1300);
+	await run.emit("session_start", { reason: "resume" });
+	await eventually(() => run.messages.length === 1, 3000);
+	assert.match(run.messages[0].message.content, /Timer elapsed/);
+	await run.call({ label: "late file", file: "late.exit", timeoutSeconds: 1 });
+	await run.emit("session_shutdown", { reason: "quit" });
+	await writeFile(join(run.directory, "late.exit"), "ok");
+	await sleep(1300);
+	await run.emit("session_start", { reason: "resume" });
+	await eventually(() => run.messages.length === 2, 3000);
+	assert.match(run.messages[1].message.content, /Event file received/);
+	await run.call({ label: "missing file", file: "missing.exit", timeoutSeconds: 1 });
+	await run.emit("session_shutdown", { reason: "quit" });
+	await sleep(1300);
+	await run.emit("session_start", { reason: "resume" });
+	await eventually(() => run.messages.length === 3, 3000);
+	assert.match(run.messages[2].message.content, /Timed out after 1 seconds/);
+});
+
+test("a wait cancelled by tree navigation is not re-armed on the next start", runtimeOptions, async (t) => {
+	const run = await runtime(t);
+	await run.call({ label: "tree", file: "tree.exit" });
+	await run.emit("session_tree");
+	assert.equal(run.session.getBranch().at(-1).data.status, "cancelled");
+	await run.emit("session_shutdown", { reason: "reload" });
+	await run.emit("session_start", { reason: "reload" });
+	assert.equal(await run.emit("cache_warming_decision"), undefined);
+	assert.equal(run.session.getBranch().at(-1).data.status, "cancelled");
+});
+
+test("forked or new sessions do not re-arm a copied wait", runtimeOptions, async (t) => {
+	for (const reason of ["fork", "new"]) {
+		const run = await runtime(t);
+		await run.call({ label: "copied", file: reason + ".exit" });
+		await run.emit("session_shutdown", { reason });
+		await run.emit("session_start", { reason });
 		assert.match(run.notices.at(-1), /interrupted/);
-		await writeFile(join(run.directory, "event"), "done");
-		await sleep(50);
-		assert.equal(run.messages.length, 0);
-		await run.call({ label: "tree", file: "tree-event" });
-		await run.emit("session_tree");
-		await writeFile(join(run.directory, "tree-event"), "done");
-		await sleep(50);
-		assert.equal(run.messages.length, 0);
-	},
-);
+		assert.equal(await run.emit("cache_warming_decision"), undefined);
+	}
+});
 
 test(
 	"commands arm JSON waits, reject malformed input/busy arming, and deliver a queued follow-up",
