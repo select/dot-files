@@ -105,15 +105,17 @@ export class TimerProgressMonitor {
 	private started?: number
 	private readonly seconds: number
 	private readonly update: (value: ProgressValue, unavailable: boolean) => void
+	private readonly startedAt?: number
 
-	constructor(seconds: number, update: (value: ProgressValue, unavailable: boolean) => void) {
+	constructor(seconds: number, update: (value: ProgressValue, unavailable: boolean) => void, startedAt?: number) {
 		this.seconds = seconds
 		this.update = update
+		this.startedAt = startedAt
 	}
 
 	start(): void {
 		if (this.stopped || this.started !== undefined) return
-		this.started = Date.now()
+		this.started = this.startedAt ?? Date.now()
 		const tick = () => {
 			if (this.stopped) return
 			const elapsed = Math.min(this.seconds, (Date.now() - this.started!) / 1000)
